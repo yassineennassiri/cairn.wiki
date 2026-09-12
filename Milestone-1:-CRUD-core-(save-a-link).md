@@ -14,12 +14,18 @@ Cairn is a private "read it later" app. A user pastes a URL, saves it, and
 sees the list of saved links, newest first. This milestone took it from an
 empty project to a working feature deployed on the public internet.
 
-From the user's chair, the finished feature does three things:
+From the user's chair, the finished feature does four things:
 
 - **Save**: paste a URL into a box, click Save, and it is stored.
 - **See**: the saved links appear as a list on the page.
+- **Remove**: click Delete on a link and it is gone, from the page and the
+  database.
 - **Live**: the app runs on the internet, reachable by anyone, not just on the
   laptop it was built on.
+
+Save, See, and Remove are the C, R, and D of CRUD (Create, Read, Update,
+Delete). Cairn has no Update: there is nothing to edit on a saved link, so that
+letter is deliberately absent. "CRUD core" here means Create, Read, Delete.
 
 The goal of the milestone was not the feature for its own sake. It was to
 build one complete CRUD feature end to end and ship it, and to understand
@@ -29,16 +35,26 @@ every layer well enough that AI-generated code could not fool me.
 
 ## 2. The cast: the four players and where each runs
 
-Four files carry the save-a-link feature. Each has one job, and each runs on a
-specific machine. The machine each runs on is the single most important fact,
-because it explains how they are allowed to talk to each other.
+Five files carry the feature. Each has one job, and each runs on a specific
+machine. The machine each runs on is the single most important fact, because it
+explains how they are allowed to talk to each other.
 
 | Player | File | Runs on | Its one job |
 |--------|------|---------|-------------|
-| Frontend | `app/page.tsx` | the browser (user's machine) | collect input, show the list |
-| Backend | `app/api/links/route.ts` | the server | turn a request into a database operation |
+| Frontend | `app/page.tsx` | the browser (user's machine) | collect input, show the list, delete buttons |
+| Backend (collection) | `app/api/links/route.ts` | the server | save (POST) and list (GET) links |
+| Backend (one link) | `app/api/links/[id]/route.ts` | the server | delete (DELETE) one specific link |
 | Prisma Client | `lib/prisma.ts` | the server | talk to the database on everyone's behalf |
 | Database | Neon `Link` table | Neon's server | store the rows permanently |
+
+Note the two backend files, and why there are two. `app/api/links/route.ts`
+answers `/api/links`, the address of the whole collection, so it holds the
+operations that act on the collection: save a new link and list them all.
+`app/api/links/[id]/route.ts` answers `/api/links/5`, the address of one
+specific link, so it holds the operation that acts on a single member: delete.
+That split is not arbitrary; it follows the web convention that a collection
+and one of its members have different addresses. Section 6 explains the `[id]`
+folder in full.
 
 Three supporting files stand around the cast:
 
@@ -54,12 +70,15 @@ Here is the still picture of the parts and how they connect.
 
 ```mermaid
 flowchart LR
-    P["page.tsx<br/>browser: form + list"]
-    R["route.ts<br/>server: POST + GET"]
+    P["page.tsx<br/>browser: form, list, delete buttons"]
+    R["api/links/route.ts<br/>server: POST + GET"]
+    RID["api/links/[id]/route.ts<br/>server: DELETE"]
     C["lib/prisma.ts<br/>Prisma Client, server"]
     DB[("Neon<br/>Link table")]
-    P -->|"HTTP request (network crossing)"| R
+    P -->|"HTTP: POST, GET to /api/links"| R
+    P -->|"HTTP: DELETE to /api/links/5"| RID
     R -->|"import and call (same program)"| C
+    RID -->|"import and call (same program)"| C
     C -->|"SQL query (network crossing)"| DB
 ```
 
@@ -156,7 +175,83 @@ the frontend functions are `async`.
 
 ---
 
-## 5. Prisma's two moments
+## 5. How a delete travels
+
+Delete is the same shape as save, with one new twist: the request must name
+*which* link to remove. Save and list act on the whole collection, so neither
+needed to identify a specific row. Delete acts on one link, so the id of that
+link has to travel with the request.
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant P as "page.tsx (browser)"
+    participant R as "route.ts in [id] (server)"
+    participant C as "Prisma Client (server)"
+    participant DB as "Neon: Link table"
+    U->>P: click Delete on link 5
+    P->>R: DELETE /api/links/5
+    Note over R: Next.js captures id = 5 from the URL
+    R->>C: prisma.link.delete({ where: { id: 5 } })
+    C->>DB: DELETE FROM Link WHERE id = 5
+    DB-->>C: row removed
+    C-->>R: the deleted link
+    R-->>P: 200 OK
+    Note over P: fetchLinks() refetches
+    P->>U: re-render list without link 5
+```
+
+### An HTTP request is method plus address, and sometimes a body
+
+The delete makes visible something that was always true. An HTTP request is not
+just an address. It carries three things:
+
+- **A method**: the verb, `GET`, `POST`, or `DELETE`. It says what *kind* of
+  action you intend.
+- **An address**: the URL. It says *what* you are acting on.
+- **Sometimes a body**: extra data, like the `{ url }` that Save's POST carried.
+
+The three Cairn operations differ exactly along these lines:
+
+- **Save**: `POST` to `/api/links`, body `{ url }`. Verb "create", address "the
+  collection", body carries the new data.
+- **List**: `GET` to `/api/links`, no body. Verb "read", address "the
+  collection".
+- **Delete**: `DELETE` to `/api/links/5`, no body. Verb "remove", address "this
+  one specific link".
+
+On the receiving end, the server reads both the method and the address to pick
+exactly one handler: the address `/api/links/5` matches the `[id]` route, and
+the method `DELETE` picks the `DELETE` function inside it. Method plus address
+together select the handler. This is why one file can hold `POST` and `GET`
+side by side, and why the single-link operations live in a different file from
+the collection operations.
+
+### Why the id rides in the address, not the body
+
+A design decision sits here, and it was made deliberately. The id could have
+travelled in the request body (`{ id: 5 }` sent to `/api/links`). Instead it
+rides in the URL path (`/api/links/5`). The reason is a web convention, not
+performance: **a specific resource has its own address.** `/api/links` is the
+collection; `/api/links/5` is the one link with id 5. That address is
+shareable, bookmarkable, and any tool can act on link 5 just by knowing it,
+with no special knowledge of the app.
+
+Two things this is *not* about, worth stating because they are tempting wrong
+guesses:
+
+- It is not about the browser "knowing" the id. The browser knows the id either
+  way; the question is only whether the id becomes part of the address or hides
+  in the body.
+- It is not an optimisation. Path or body, the handler ends up running the same
+  `prisma.link.delete({ where: { id: 5 } })` and the same SQL. And deleting by
+  id never scans the table anyway, because the id is the primary key, which is
+  indexed, so the database jumps near-directly to the row. Addressing and
+  performance are separate matters.
+
+---
+
+## 6. Prisma's two moments
 
 Most confusion about Prisma comes from collapsing two different moments into
 one. There is a setup moment that happens once when you run commands, and a
@@ -199,7 +294,7 @@ one file, `schema.prisma`, then migrating, and both outputs follow.
 
 ---
 
-## 6. The concepts, grouped
+## 7. The concepts, grouped
 
 Roughly bottom to top, the way they were learned.
 
@@ -303,13 +398,92 @@ request type. In the App Router:
 - **Folder path is the web address.** A `route.ts` file in `app/api/links`
   answers requests to `/api/links`.
 - **Function name is the request type.** `export async function POST` handles
-  POST, `GET` handles GET. One file can hold several, side by side.
-- **POST versus GET.** A GET is "just show me something" and changes nothing. A
-  POST is "here is data, create something." Saving sends data and creates a
-  row, so it is a POST. Using GET to save would be wrong, because GETs can be
-  cached or repeated freely.
+  POST, `GET` handles GET, `DELETE` handles DELETE. One file can hold several,
+  side by side.
+- **POST versus GET versus DELETE.** A GET is "just show me something" and
+  changes nothing. A POST is "here is data, create something." A DELETE is
+  "remove this." Saving sends data and creates a row, so it is a POST. Using
+  GET to save would be wrong, because GETs can be cached or repeated freely.
 - **Status codes.** A short number telling the caller what happened: `200` is
-  "ok", `201` is "created" (the honest code for a successful insert).
+  "ok", `201` is "created" (the honest code for a successful insert). A delete
+  returns `200`, not `201`, because nothing was created.
+
+### Dynamic routes: an address with a variable slot
+
+Save and list live at a fixed address, `/api/links`. Delete needs to name one
+specific link, `/api/links/5`, and you cannot make a fixed file for every
+possible id. A dynamic route solves this: one route with a variable slot in its
+address.
+
+You create a folder whose name is in square brackets: `[id]`. The brackets tell
+Next.js "this part of the address is a slot, not a fixed word; capture whatever
+value appears here and call it `id`." So `app/api/links/[id]/route.ts` answers
+`/api/links/1`, `/api/links/2`, `/api/links/anything`, and inside the handler
+you read which value was used. Definition to keep: a dynamic segment is a folder
+named in square brackets that matches any value in that position of the URL and
+passes it to the handler as a named parameter.
+
+The delete handler, `app/api/links/[id]/route.ts`:
+
+```typescript
+import { NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+
+export async function DELETE(
+  request: Request,
+  { params }: { params: Promise<{ id: string }> }
+) {
+  const { id } = await params;
+
+  const link = await prisma.link.delete({
+    where: { id: Number(id) },
+  });
+
+  return NextResponse.json(link);
+}
+```
+
+Two parts worth holding:
+
+- **`{ params }` is how the captured id reaches the handler.** In current
+  Next.js it arrives as a Promise, which is why the type is
+  `Promise<{ id: string }>` and the next line does `await params`.
+- **`Number(id)` matters.** Everything in a URL is text, so `id` is the string
+  `"5"`. But the `Link` model's `id` is an `Int`. `Number(id)` converts the
+  text to the number so it matches the column's type. Hand Prisma a string where
+  it expects a number and the query fails. This is the type-alignment idea in
+  action.
+
+And `where: { id: ... }` is the id doing exactly the job it was created for back
+in the data model: naming one specific row so the operation targets it and
+nothing else.
+
+The delete button, added to each `<li>` in `app/page.tsx`, plus its handler:
+
+```typescript
+async function handleDelete(id: number) {
+  await fetch(`/api/links/${id}`, {
+    method: "DELETE",
+  });
+  fetchLinks();
+}
+```
+
+```tsx
+<li key={link.id} className="flex justify-between items-center border rounded px-3 py-2">
+  <span>{link.url}</span>
+  <button onClick={() => handleDelete(link.id)} className="text-red-600">
+    Delete
+  </button>
+</li>
+```
+
+The key line is `onClick={() => handleDelete(link.id)}`. Each `<li>` is drawn
+from one `link`, so `link.id` here is that link's own id. Clicking its button
+calls `handleDelete` with that specific id, which builds the address
+`/api/links/5` and sends the DELETE. Then `fetchLinks()` refetches, the same
+pattern as save, so the list redraws without the removed link. This is why each
+link object had to carry its id: it is what the button hands to the request.
 
 ### The single shared Prisma Client
 
@@ -381,7 +555,7 @@ pagination, deferred until a milestone forces it.
 
 ---
 
-## 7. Deployment: the one lesson, in five costumes
+## 8. Deployment: the one lesson, in five costumes
 
 Deploying taught the single hardest truth of shipping software:
 
@@ -455,7 +629,7 @@ if (process.env.NODE_ENV !== "production") {
 
 ---
 
-## 8. Problems met (the loop's record)
+## 9. Problems met (the loop's record)
 
 The pile of real problems the build surfaced, which is the record of what was
 learned.
@@ -472,7 +646,7 @@ learned.
 
 ---
 
-## 9. Principles to carry forward
+## 10. Principles to carry forward
 
 - The data model is the foundation every layer is built on. Decide it first.
 - Same machine means import; different machines mean a request over the network.
@@ -482,6 +656,9 @@ learned.
   it.
 - The schema is the source of truth; the Client and the table are rebuilt from
   it. Never edit an output by hand.
+- A request is method plus address, sometimes a body. A collection and one of
+  its members have different addresses (`/api/links` versus `/api/links/5`), and
+  a variable slot in an address is a dynamic route.
 - Things not committed to the repo do not travel to production. Set them up on
   the production side deliberately.
 - When production breaks, read the actual error and confirm which deployment
