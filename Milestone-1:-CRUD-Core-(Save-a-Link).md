@@ -1,5 +1,3 @@
-# Milestone 1: CRUD Core (Save a Link)
-
 This is the reference note for the first milestone of Cairn. It records what
 was built, how the pieces fit, and the concepts learned, so a future reader
 with no memory of the work can rebuild the understanding without re-deriving
